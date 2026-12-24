@@ -124,6 +124,16 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
 	if err != nil {
 		return nil, fmt.Errorf("token 交换失败: %w", err)
 	}
+	// 官方 CLI 登录流程：换 code 得到的 access_token 只含身份 scope，
+	// 随后用 refresh_token 依次按 APITokenScopes、APITokenScopesWithAICode 刷新两次，
+	// 最终使用带 aicode scope 的 access_token 调用 API。refresh 响应不含新的 refresh_token。
+	if strings.TrimSpace(tokenResp.RefreshToken) != "" {
+		apiToken := s.upgradeTokenScopes(ctx, client, tokenResp.RefreshToken)
+		if apiToken != nil {
+			apiToken.RefreshToken = tokenResp.RefreshToken
+			tokenResp = apiToken
+		}
+	}
 
 	// 删除 session
 	s.sessionStore.Delete(input.SessionID)
@@ -163,8 +173,97 @@ func (s *AntigravityOAuthService) ExchangeCode(ctx context.Context, input *Antig
 	// 令牌刚获取，立即设置隐私（不依赖后续账号创建流程）
 	result.PrivacyMode = setAntigravityPrivacy(ctx, result.AccessToken, result.ProjectID, proxyURL)
 
+	// 与官方 CLI 登录后的启动请求一致（尽力而为，失败不阻断）
+	s.runPostLoginRequests(ctx, proxyURL, result.AccessToken, result.ProjectID)
+
 	return result, nil
 }
+
+// upgradeTokenScopes 按官方 CLI 登录流程用 refresh_token 换取带 API scope 的 access_token。
+// 刷新失败时返回 nil，由调用方继续使用换 code 得到的 token。
+func (s *AntigravityOAuthService) upgradeTokenScopes(ctx context.Context, client *antigravity.Client, refreshToken string) *antigravity.TokenResponse {
+	var last *antigravity.TokenResponse
+	for _, scope := range []string{antigravity.APITokenScopes, antigravity.APITokenScopesWithAICode} {
+		tokenResp, err := client.RefreshTokenWithScope(ctx, refreshToken, scope)
+		if err != nil {
+			fmt.Printf("[AntigravityOAuth] 警告: 按 scope 刷新 token 失败: %v\n", err)
+			return last
+		}
+		last = tokenResp
+	}
+	return last
+}
+
+// runPostLoginRequests 发送官方 CLI 登录后立即发出的请求：
+// fetchUserInfo → fetchAdminControls → fetchAvailableModels → listExperiments
+// → retrieveUserQuotaSummary → fetchConfig。顺序与抓包一致，任何失败只打印警告。
+func (s *AntigravityOAuthService) runPostLoginRequests(ctx context.Context, proxyURL, accessToken, projectID string) {
+	if strings.TrimSpace(accessToken) == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, antigravityPostLoginRequestTimeout)
+	defer cancel()
+	client, err := antigravity.NewClient(proxyURL)
+	if err != nil {
+		fmt.Printf("[AntigravityOAuth] 警告: 创建 post-login client 失败: %v\n", err)
+		return
+	}
+	baseURL := antigravity.DailyBaseURL
+	hasProject := strings.TrimSpace(projectID) != ""
+	steps := []struct {
+		name string
+		run  func() error
+	}{
+		{"fetchUserInfo", func() error {
+			if !hasProject {
+				return nil
+			}
+			_, err := client.FetchUserInfo(ctx, accessToken, projectID)
+			return err
+		}},
+		{"fetchAdminControls", func() error {
+			if !hasProject {
+				return nil
+			}
+			return client.FetchAdminControls(ctx, baseURL, accessToken, projectID)
+		}},
+		{"fetchAvailableModels", func() error {
+			if !hasProject {
+				return nil
+			}
+			_, _, err := client.FetchAvailableModelsFromURL(ctx, baseURL, accessToken, projectID, antigravityPostLoginModelsBodyLimit)
+			return err
+		}},
+		{"listExperiments", func() error {
+			if !hasProject {
+				return nil
+			}
+			return client.ListExperiments(ctx, baseURL, accessToken, projectID)
+		}},
+		{"retrieveUserQuotaSummary", func() error {
+			if !hasProject {
+				return nil
+			}
+			_, err := client.RetrieveUserQuotaSummaryFromURL(ctx, baseURL, accessToken, projectID)
+			return err
+		}},
+		{"fetchConfig", func() error {
+			return client.FetchConfig(ctx, accessToken)
+		}},
+	}
+	for _, step := range steps {
+		if err := step.run(); err != nil {
+			fmt.Printf("[AntigravityOAuth] 警告: post-login %s 失败: %v\n", step.name, err)
+		}
+	}
+}
+
+const (
+	// antigravityPostLoginRequestTimeout 是登录后启动请求的总超时。
+	antigravityPostLoginRequestTimeout = 20 * time.Second
+	// antigravityPostLoginModelsBodyLimit 是 fetchAvailableModels 响应体上限（官方约 41 KB）。
+	antigravityPostLoginModelsBodyLimit = 4 << 20
+)
 
 const antigravityOAuthExpirySkew = 5 * time.Minute
 
@@ -193,9 +292,14 @@ func (s *AntigravityOAuthService) RefreshToken(ctx context.Context, refreshToken
 			expiresAt := now.Unix() + tokenResp.ExpiresIn - int64(antigravityOAuthExpirySkew/time.Second)
 			fmt.Printf("[AntigravityOAuth] Token refreshed: expires_in=%d, expires_at=%d (%s)\n",
 				tokenResp.ExpiresIn, expiresAt, time.Unix(expiresAt, 0).Format("2006-01-02 15:04:05"))
+			// Google 的 refresh 响应不返回新的 refresh_token，保留原值。
+			refreshedRefreshToken := tokenResp.RefreshToken
+			if strings.TrimSpace(refreshedRefreshToken) == "" {
+				refreshedRefreshToken = refreshToken
+			}
 			return &AntigravityTokenInfo{
 				AccessToken:  tokenResp.AccessToken,
-				RefreshToken: tokenResp.RefreshToken,
+				RefreshToken: refreshedRefreshToken,
 				ExpiresIn:    tokenResp.ExpiresIn,
 				ExpiresAt:    expiresAt,
 				TokenType:    tokenResp.TokenType,

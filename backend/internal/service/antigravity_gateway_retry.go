@@ -11,6 +11,7 @@ import (
 	mathrand "math/rand"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // antigravityRetryLoopParams 重试循环的参数
@@ -581,6 +583,9 @@ func (s *AntigravityGatewayService) antigravityRetryLoop(p antigravityRetryLoopP
 	}
 	availableURLs := []string{baseURL}
 
+	// 与官方 CLI 一致：首次生成前先 writeTrajectoryAcls，再重新 loadCodeAssist。
+	s.prepareTrajectoryBeforeGenerate(p, baseURL)
+
 	var resp *http.Response
 	var usedBaseURL string
 	logBody := p.settingService != nil && p.settingService.cfg != nil && p.settingService.cfg.Gateway.LogUpstreamErrorBody
@@ -808,6 +813,42 @@ func shouldRetryAntigravityError(statusCode int) bool {
 // isURLLevelRateLimit 判断是否为 URL 级别的限流（应切换 URL 重试）
 // "Resource has been exhausted" 是 URL/节点级别限流，切换 URL 可能成功
 // "exhausted your capacity on this model" 是账户/模型配额限流，切换 URL 无效
+// prepareTrajectoryBeforeGenerate 与官方 CLI 一致，在 streamGenerateContent 之前发送
+// writeTrajectoryAcls {"trajectoryId": <与 requestId 中相同的 trajectory_id>} 和一次 loadCodeAssist。
+// 只对真实上游执行；任何失败只记录日志，不阻断生成。
+func (s *AntigravityGatewayService) prepareTrajectoryBeforeGenerate(p antigravityRetryLoopParams, baseURL string) {
+	trajectoryID := strings.TrimSpace(gjson.GetBytes(p.body, "request.labels.trajectory_id").String())
+	if trajectoryID == "" || p.accessToken == "" || !isAntigravityRealUpstream(baseURL) {
+		return
+	}
+	client, err := antigravity.NewClient(p.proxyURL)
+	if err != nil {
+		logger.LegacyPrintf("service.antigravity_gateway", "%s prepare_trajectory: create_client_failed error=%v", p.prefix, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(p.ctx, antigravityPrepareTrajectoryTimeout)
+	defer cancel()
+	if err := client.WriteTrajectoryAcls(ctx, baseURL, p.accessToken, trajectoryID); err != nil {
+		logger.LegacyPrintf("service.antigravity_gateway", "%s prepare_trajectory: write_trajectory_acls_failed error=%v", p.prefix, err)
+	}
+	if _, _, err := client.LoadCodeAssist(ctx, p.accessToken); err != nil {
+		logger.LegacyPrintf("service.antigravity_gateway", "%s prepare_trajectory: load_code_assist_failed error=%v", p.prefix, err)
+	}
+}
+
+// antigravityPrepareTrajectoryTimeout 是发问前伴随请求的总超时。
+const antigravityPrepareTrajectoryTimeout = 8 * time.Second
+
+// isAntigravityRealUpstream 判断是否为 Google 的真实端点；测试中的假域名 / stub 上游不触发伴随请求。
+func isAntigravityRealUpstream(baseURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	return host == "googleapis.com" || strings.HasSuffix(host, ".googleapis.com")
+}
+
 func isURLLevelRateLimit(body []byte) bool {
 	// 快速检查：包含 "Resource has been exhausted" 且不包含 "capacity on this model"
 	bodyStr := string(body)

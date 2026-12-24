@@ -62,7 +62,7 @@ func NewAPIRequestWithURL(ctx context.Context, baseURL, action, accessToken stri
 	// 基础 Headers（与 Antigravity-Manager 保持一致）
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
+	setAIDEAPIHeaders(req, ctx)
 	if isStream {
 		req.Header.Set("Content-Encoding", "gzip")
 	}
@@ -98,9 +98,20 @@ type UserInfo struct {
 type LoadCodeAssistRequest struct {
 	Metadata struct {
 		IDEType    string `json:"ideType"`
-		IDEVersion string `json:"ideVersion"`
-		IDEName    string `json:"ideName"`
+		IDEVersion string `json:"ideVersion,omitempty"`
+		IDEName    string `json:"ideName,omitempty"`
 	} `json:"metadata"`
+}
+
+// DefaultAccountTrack 是官方 CLI 对消费级账号在所有 aicode / daily-cloudcode-pa
+// 请求上发送的 X-Aicode-Account-Track 头的值（抓包：agy 1.6.4，Linux）。
+const DefaultAccountTrack = "consumer"
+
+// setAIDEAPIHeaders 设置官方 CLI 在 aicode / daily-cloudcode-pa 请求上发送的
+// User-Agent 与 X-Aicode-Account-Track。
+func setAIDEAPIHeaders(req *http.Request, ctx context.Context) {
+	req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
+	req.Header.Set("X-Aicode-Account-Track", DefaultAccountTrack)
 }
 
 // TierInfo 账户类型信息
@@ -383,6 +394,8 @@ func (c *Client) ExchangeCode(ctx context.Context, code, codeVerifier string) (*
 	params.Set("redirect_uri", RedirectURI)
 	params.Set("grant_type", "authorization_code")
 	params.Set("code_verifier", codeVerifier)
+	// 官方 CLI 在换 code 时只申请身份 scope，API scope 由随后的 refresh 获取。
+	params.Set("scope", IdentityTokenScopes)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, TokenURL, strings.NewReader(params.Encode()))
 	if err != nil {
@@ -413,8 +426,15 @@ func (c *Client) ExchangeCode(ctx context.Context, code, codeVerifier string) (*
 	return &tokenResp, nil
 }
 
-// RefreshToken 刷新 access_token
+// RefreshToken 刷新 access_token。
+// 官方 CLI 的 refresh 请求总是附带 scope，默认申请登录流程最终使用的完整 API scope。
 func (c *Client) RefreshToken(ctx context.Context, refreshToken string) (*TokenResponse, error) {
+	return c.RefreshTokenWithScope(ctx, refreshToken, APITokenScopesWithAICode)
+}
+
+// RefreshTokenWithScope 用指定 scope 刷新 access_token。
+// Google 的 refresh 响应不返回新的 refresh_token，调用方需保留原值。
+func (c *Client) RefreshTokenWithScope(ctx context.Context, refreshToken, scope string) (*TokenResponse, error) {
 	clientSecret, err := getClientSecret()
 	if err != nil {
 		return nil, err
@@ -425,6 +445,9 @@ func (c *Client) RefreshToken(ctx context.Context, refreshToken string) (*TokenR
 	params.Set("client_secret", clientSecret)
 	params.Set("refresh_token", refreshToken)
 	params.Set("grant_type", "refresh_token")
+	if scope != "" {
+		params.Set("scope", scope)
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, TokenURL, strings.NewReader(params.Encode()))
 	if err != nil {
@@ -490,9 +513,8 @@ func (c *Client) GetUserInfo(ctx context.Context, accessToken string) (*UserInfo
 // 支持 URL fallback：sandbox → daily → prod
 func (c *Client) LoadCodeAssist(ctx context.Context, accessToken string) (*LoadCodeAssistResponse, map[string]any, error) {
 	reqBody := LoadCodeAssistRequest{}
+	// 官方 CLI 的请求体只有 ideType：{"metadata":{"ideType":"ANTIGRAVITY"}}
 	reqBody.Metadata.IDEType = "ANTIGRAVITY"
-	reqBody.Metadata.IDEVersion = GetUserAgentVersionForContext(ctx)
-	reqBody.Metadata.IDEName = "antigravity"
 
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
@@ -512,7 +534,7 @@ func (c *Client) LoadCodeAssist(ctx context.Context, accessToken string) (*LoadC
 		}
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
+		setAIDEAPIHeaders(req, ctx)
 
 		resp, err := servertiming.Do(c.httpClient, req)
 		if err != nil {
@@ -591,7 +613,7 @@ func (c *Client) OnboardUser(ctx context.Context, accessToken, tierID string) (s
 			}
 			req.Header.Set("Authorization", "Bearer "+accessToken)
 			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
+			setAIDEAPIHeaders(req, ctx)
 
 			resp, err := servertiming.Do(c.httpClient, req)
 			if err != nil {
@@ -747,7 +769,7 @@ func (c *Client) fetchAvailableModels(ctx context.Context, availableURLs []strin
 		}
 		req.Header.Set("Authorization", "Bearer "+accessToken)
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
+		setAIDEAPIHeaders(req, ctx)
 
 		resp, err := servertiming.Do(fetchClient, req)
 		if err != nil {
@@ -843,6 +865,84 @@ func isAllowedFetchAvailableModelsRedirectHost(host string) bool {
 // privacyBaseURL 隐私设置 API 仅使用 daily 端点（与 Antigravity 客户端行为一致）
 const privacyBaseURL = antigravityDailyBaseURL
 
+// DailyBaseURL 是官方 CLI 登录后各 v1internal 请求使用的端点。
+const DailyBaseURL = antigravityDailyBaseURL
+
+// AICodeBaseURL 是 aicode.googleapis.com，官方 CLI 启动时在这里调用 fetchConfig。
+const AICodeBaseURL = "https://aicode.googleapis.com"
+
+// postV1InternalJSON 发送 JSON body 的 v1internal POST，返回原始响应体（限制在 bodyLimit 内）。
+// 请求头与官方 CLI 一致：Authorization、Content-Type、User-Agent、X-Aicode-Account-Track。
+func (c *Client) postV1InternalJSON(ctx context.Context, baseURL, action, accessToken string, payload any, bodyLimit int64) ([]byte, error) {
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("序列化 %s 请求失败: %w", action, err)
+	}
+	apiURL := strings.TrimRight(baseURL, "/") + "/v1internal:" + action
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, fmt.Errorf("创建 %s 请求失败: %w", action, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Content-Type", "application/json")
+	setAIDEAPIHeaders(req, ctx)
+	return c.doJSONRequest(req, bodyLimit)
+}
+
+// doJSONRequest 执行请求并返回非 2xx 以外的原始响应体。
+func (c *Client) doJSONRequest(req *http.Request, bodyLimit int64) ([]byte, error) {
+	resp, err := servertiming.Do(c.httpClient, req)
+	if err != nil {
+		return nil, fmt.Errorf("%s 请求失败: %w", req.URL.Path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, bodyLimit+1))
+	if err != nil {
+		return nil, fmt.Errorf("读取 %s 响应失败: %w", req.URL.Path, err)
+	}
+	if int64(len(respBody)) > bodyLimit {
+		return nil, fmt.Errorf("%s 响应超过 %d 字节", req.URL.Path, bodyLimit)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%s 失败 (HTTP %d): %s", req.URL.Path, resp.StatusCode, string(respBody))
+	}
+	return respBody, nil
+}
+
+// WriteTrajectoryAcls 与官方 CLI 一致，在首次生成前登记 trajectory ACL。
+// 官方请求：POST /v1internal:writeTrajectoryAcls {"trajectoryId": "<uuid>"}，响应 {}。
+func (c *Client) WriteTrajectoryAcls(ctx context.Context, baseURL, accessToken, trajectoryID string) error {
+	_, err := c.postV1InternalJSON(ctx, baseURL, "writeTrajectoryAcls", accessToken,
+		struct {
+			TrajectoryID string `json:"trajectoryId"`
+		}{TrajectoryID: trajectoryID}, 64<<10)
+	return err
+}
+
+// FetchAdminControls 与官方 CLI 启动流程一致：POST /v1internal:fetchAdminControls {"project": ...}。
+func (c *Client) FetchAdminControls(ctx context.Context, baseURL, accessToken, projectID string) error {
+	_, err := c.postV1InternalJSON(ctx, baseURL, "fetchAdminControls", accessToken, FetchAvailableModelsRequest{Project: projectID}, 1<<20)
+	return err
+}
+
+// ListExperiments 与官方 CLI 启动流程一致：POST /v1internal:listExperiments {"project": ...}。
+func (c *Client) ListExperiments(ctx context.Context, baseURL, accessToken, projectID string) error {
+	_, err := c.postV1InternalJSON(ctx, baseURL, "listExperiments", accessToken, FetchAvailableModelsRequest{Project: projectID}, 4<<20)
+	return err
+}
+
+// FetchConfig 与官方 CLI 启动流程一致：GET https://aicode.googleapis.com/v1alpha:fetchConfig。
+func (c *Client) FetchConfig(ctx context.Context, accessToken string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, AICodeBaseURL+"/v1alpha:fetchConfig", nil)
+	if err != nil {
+		return fmt.Errorf("创建 fetchConfig 请求失败: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	setAIDEAPIHeaders(req, ctx)
+	_, err = c.doJSONRequest(req, 4<<20)
+	return err
+}
+
 // SetUserSettingsRequest setUserSettings 请求体
 type SetUserSettingsRequest struct {
 	UserSettings map[string]any `json:"user_settings"`
@@ -903,9 +1003,7 @@ func (c *Client) SetUserSettings(ctx context.Context, accessToken string) (*SetU
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "*/*")
-	req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
-	req.Header.Set("X-Goog-Api-Client", "gl-node/22.21.1")
+	setAIDEAPIHeaders(req, ctx)
 	req.Host = "daily-cloudcode-pa.googleapis.com"
 
 	resp, err := servertiming.Do(c.httpClient, req)
@@ -946,9 +1044,7 @@ func (c *Client) FetchUserInfo(ctx context.Context, accessToken, projectID strin
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "*/*")
-	req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
-	req.Header.Set("X-Goog-Api-Client", "gl-node/22.21.1")
+	setAIDEAPIHeaders(req, ctx)
 	req.Host = "daily-cloudcode-pa.googleapis.com"
 
 	resp, err := servertiming.Do(c.httpClient, req)

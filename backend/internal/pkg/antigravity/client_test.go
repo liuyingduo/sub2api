@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1367,11 +1366,15 @@ func TestClient_LoadCodeAssist_Success_RealCall(t *testing.T) {
 		if reqBody.Metadata.IDEType != "ANTIGRAVITY" {
 			t.Errorf("IDEType 不匹配: got %s, want ANTIGRAVITY", reqBody.Metadata.IDEType)
 		}
-		if strings.TrimSpace(reqBody.Metadata.IDEVersion) == "" {
-			t.Errorf("IDEVersion 不应为空")
+		// 官方 CLI 的请求体只有 ideType
+		if reqBody.Metadata.IDEVersion != "" {
+			t.Errorf("IDEVersion 应省略: got %s", reqBody.Metadata.IDEVersion)
 		}
-		if reqBody.Metadata.IDEName != "antigravity" {
-			t.Errorf("IDEName 不匹配: got %s, want antigravity", reqBody.Metadata.IDEName)
+		if reqBody.Metadata.IDEName != "" {
+			t.Errorf("IDEName 应省略: got %s", reqBody.Metadata.IDEName)
+		}
+		if got := r.Header.Get("X-Aicode-Account-Track"); got != DefaultAccountTrack {
+			t.Errorf("X-Aicode-Account-Track 不匹配: got %s, want %s", got, DefaultAccountTrack)
 		}
 
 		w.Header().Set("Content-Type", "application/json")
@@ -1961,22 +1964,25 @@ func TestClient_FetchAvailableModels_404Fallback_RealCall(t *testing.T) {
 	}
 }
 
-func TestClient_HubUserAgentAndIDEVersionUseContextOverride(t *testing.T) {
+func TestClient_CLIUserAgentUseContextOverride(t *testing.T) {
 	withTestUserAgentVersionResolver(t)
 	ctx := context.WithValue(context.Background(), userAgentVersionTestContextKey{}, "3.4.5")
-	const expectedUserAgent = "antigravity/hub/3.4.5 (aidev_client; os_type=" + runtime.GOOS + "; arch=" + runtime.GOARCH + ")"
+	expectedUserAgent := expectedCLIUserAgent("3.4.5")
 	for _, action := range []string{"generateContent", "streamGenerateContent"} {
 		req, err := NewAPIRequestWithURL(ctx, "https://upstream.example", action, "test-token", []byte(`{}`))
 		if err != nil {
 			t.Fatal(err)
 		}
 		if got := req.Header.Get("User-Agent"); got != expectedUserAgent {
-			t.Fatalf("generation request must use the context Hub user agent: %q", got)
+			t.Fatalf("generation request must use the context CLI user agent: %q", got)
+		}
+		if got := req.Header.Get("X-Aicode-Account-Track"); got != DefaultAccountTrack {
+			t.Fatalf("generation request must carry the account track header: %q", got)
 		}
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("User-Agent"); got != expectedUserAgent {
-			t.Errorf("client API must use the context Hub user agent: %q", got)
+			t.Errorf("client API must use the context CLI user agent: %q", got)
 		}
 		switch r.URL.Path {
 		case "/v1internal:loadCodeAssist":
@@ -1984,8 +1990,8 @@ func TestClient_HubUserAgentAndIDEVersionUseContextOverride(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				t.Error(err)
 			}
-			if body.Metadata.IDEVersion != "3.4.5" {
-				t.Errorf("ideVersion must match the user agent version: %q", body.Metadata.IDEVersion)
+			if body.Metadata.IDEVersion != "" {
+				t.Errorf("ideVersion must be omitted like the official CLI: %q", body.Metadata.IDEVersion)
 			}
 			_, _ = io.WriteString(w, `{"cloudaicompanionProject":"test-project"}`)
 		case "/v1internal:fetchAvailableModels":

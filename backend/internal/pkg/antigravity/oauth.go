@@ -21,12 +21,16 @@ import (
 
 const (
 	// Google OAuth 端点
-	AuthorizeURL = "https://accounts.google.com/o/oauth2/v2/auth"
+	// AuthorizeURL 与官方 CLI（agy 1.6.4）登录时打印的授权链接一致：
+	// https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=...
+	AuthorizeURL = "https://accounts.google.com/o/oauth2/auth"
 	TokenURL     = "https://oauth2.googleapis.com/token"
 	UserInfoURL  = "https://www.googleapis.com/oauth2/v2/userinfo"
 
 	// Antigravity OAuth 客户端凭证
-	ClientID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+	// 与官方 CLI（agy 1.6.4）使用的 client_id / client_secret 一致，
+	// 抓包依据：换 code 的 POST https://oauth2.googleapis.com/token 表单字段。
+	ClientID = "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com"
 
 	// AntigravityOAuthClientSecretEnv 是 Antigravity OAuth client_secret 的环境变量名。
 	AntigravityOAuthClientSecretEnv = "ANTIGRAVITY_OAUTH_CLIENT_SECRET"
@@ -35,20 +39,37 @@ const (
 	AntigravityUserAgentVersionEnv = "ANTIGRAVITY_USER_AGENT_VERSION"
 
 	// DefaultUserAgentVersion 是未通过环境变量或后台设置覆盖时使用的默认版本号。
-	DefaultUserAgentVersion = "2.42.0"
+	// 取自官方 CLI（agy 1.6.4）在 Linux 上实际发送的 User-Agent。
+	DefaultUserAgentVersion = "1.6.4"
 	// DefaultUserAgentBuildCL 是 DefaultUserAgentVersion 对应的官方构建 CL。
 	// CL 随版本变化，升级 DefaultUserAgentVersion 时必须同步更新。
-	DefaultUserAgentBuildCL = "1047352452"
+	DefaultUserAgentBuildCL = "1051926885"
+	// DefaultUserAgentAuthMethod 是官方 CLI User-Agent 中的 auth_method 字段。
+	// 抓包中消费级账号为 consumer；其他账号类型的取值未知。
+	DefaultUserAgentAuthMethod = "consumer"
 
 	// 固定的 redirect_uri（用户需手动复制 code）
-	RedirectURI = "http://localhost:8085/callback"
+	// 官方 CLI 授权后跳转到该页面并显示授权码。
+	RedirectURI = "https://antigravity.google/oauth-callback"
 
-	// OAuth scopes
-	Scopes = "https://www.googleapis.com/auth/cloud-platform " +
+	// AuthorizationScopes 是授权链接里申请的 scope（官方 CLI 只申请这一个）。
+	AuthorizationScopes = "https://www.googleapis.com/auth/flexible-api"
+
+	// IdentityTokenScopes 是用授权码换 token 时附带的 scope。
+	// 官方 CLI 在该步只申请身份信息，拿到的是仅含 openid + email 的 access_token
+	// 和 refresh_token，随后再通过 refresh_token 换取带 API scope 的 access_token。
+	IdentityTokenScopes = "openid https://www.googleapis.com/auth/userinfo.email"
+
+	// APITokenScopes 是用 refresh_token 换 access_token 时申请的 API scope。
+	APITokenScopes = "https://www.googleapis.com/auth/cloud-platform " +
 		"https://www.googleapis.com/auth/userinfo.email " +
 		"https://www.googleapis.com/auth/userinfo.profile " +
 		"https://www.googleapis.com/auth/cclog " +
 		"https://www.googleapis.com/auth/experimentsandconfigs"
+
+	// APITokenScopesWithAICode 在 APITokenScopes 基础上追加 aicode scope，
+	// 官方 CLI 登录流程最后一次 refresh 申请的就是这组 scope，之后用它调用 API。
+	APITokenScopesWithAICode = APITokenScopes + " https://www.googleapis.com/auth/aicode"
 
 	// Session 过期时间
 	SessionTTL = 30 * time.Minute
@@ -74,7 +95,8 @@ var (
 )
 
 // defaultClientSecret 可通过环境变量 ANTIGRAVITY_OAUTH_CLIENT_SECRET 配置
-var defaultClientSecret = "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"
+// 默认值是官方 CLI 与 ClientID 配对使用的 client_secret（抓包依据见 ClientID 注释）。
+var defaultClientSecret = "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"
 
 func init() {
 	// 从环境变量读取版本号，未设置则使用默认值
@@ -130,7 +152,7 @@ func BuildUserAgent(version string) string {
 	if normalized == "" {
 		normalized = defaultUserAgentVersion
 	}
-	return fmt.Sprintf("antigravity/hub/%s (%s)", normalized, buildUserAgentMetadata(normalized))
+	return fmt.Sprintf("antigravity/cli/%s (%s)", normalized, buildUserAgentMetadata(normalized))
 }
 
 // buildUserAgentMetadata 构造 UA 括号内的元数据。
@@ -140,7 +162,7 @@ func buildUserAgentMetadata(version string) string {
 	if version == DefaultUserAgentVersion {
 		metadata += "; cl=" + DefaultUserAgentBuildCL
 	}
-	return metadata
+	return metadata + "; auth_method=" + DefaultUserAgentAuthMethod
 }
 
 // GetUserAgentForContext 返回当前请求应使用的 User-Agent。
@@ -407,19 +429,33 @@ func base64URLEncode(data []byte) string {
 	return strings.TrimRight(base64.URLEncoding.EncodeToString(data), "=")
 }
 
-// BuildAuthorizationURL 构建 Google OAuth 授权 URL
+// BuildAuthorizationURL 构建 Google OAuth 授权 URL。
+// 参数集合与顺序和官方 CLI 登录时打印的链接一致：
+// access_type, client_id, code_challenge, code_challenge_method, prompt,
+// redirect_uri, response_type, scope, state（不含 include_granted_scopes）。
 func BuildAuthorizationURL(state, codeChallenge string) string {
-	params := url.Values{}
-	params.Set("client_id", ClientID)
-	params.Set("redirect_uri", RedirectURI)
-	params.Set("response_type", "code")
-	params.Set("scope", Scopes)
-	params.Set("state", state)
-	params.Set("code_challenge", codeChallenge)
-	params.Set("code_challenge_method", "S256")
-	params.Set("access_type", "offline")
-	params.Set("prompt", "consent")
-	params.Set("include_granted_scopes", "true")
-
-	return fmt.Sprintf("%s?%s", AuthorizeURL, params.Encode())
+	pairs := [][2]string{
+		{"access_type", "offline"},
+		{"client_id", ClientID},
+		{"code_challenge", codeChallenge},
+		{"code_challenge_method", "S256"},
+		{"prompt", "consent"},
+		{"redirect_uri", RedirectURI},
+		{"response_type", "code"},
+		{"scope", AuthorizationScopes},
+		{"state", state},
+	}
+	var b strings.Builder
+	b.WriteString(AuthorizeURL)
+	for i, kv := range pairs {
+		if i == 0 {
+			b.WriteByte('?')
+		} else {
+			b.WriteByte('&')
+		}
+		b.WriteString(url.QueryEscape(kv[0]))
+		b.WriteByte('=')
+		b.WriteString(url.QueryEscape(kv[1]))
+	}
+	return b.String()
 }

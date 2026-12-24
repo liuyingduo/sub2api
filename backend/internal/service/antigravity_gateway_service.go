@@ -17,7 +17,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 )
 
@@ -751,7 +750,7 @@ func injectIdentityPatchToGeminiRequest(body []byte) ([]byte, error) {
 
 // wrapV1InternalRequest 包装请求为 v1internal 格式
 func (s *AntigravityGatewayService) wrapV1InternalRequest(projectID, model string, originalBody []byte) ([]byte, error) {
-	var request any
+	var request map[string]any
 	if err := json.Unmarshal(originalBody, &request); err != nil {
 		return nil, fmt.Errorf("解析请求体失败: %w", err)
 	}
@@ -759,10 +758,21 @@ func (s *AntigravityGatewayService) wrapV1InternalRequest(projectID, model strin
 	if projectID == "" {
 		return nil, errAntigravityProjectIDRequired
 	}
+	if request == nil {
+		request = map[string]any{}
+	}
 
+	// 与官方 CLI 一致的 requestId / request.labels / request.sessionId
+	identity := antigravity.NewV1InternalIdentity()
+	if _, ok := request["labels"]; !ok {
+		request["labels"] = identity.Labels(model)
+	}
+	if sid, _ := request["sessionId"].(string); strings.TrimSpace(sid) == "" {
+		request["sessionId"] = antigravity.NewV1InternalSessionID()
+	}
 	wrapped := map[string]any{
 		"project":     projectID,
-		"requestId":   "agent-" + uuid.New().String(),
+		"requestId":   identity.RequestID,
 		"userAgent":   "antigravity", // 固定值，与官方客户端一致
 		"requestType": "agent",
 		"model":       model,

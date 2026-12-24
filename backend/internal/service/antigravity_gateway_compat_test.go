@@ -822,11 +822,11 @@ func antigravityCompatIntPtr(v int) *int { return &v }
 func TestAntigravityCompatRoutesByMappedModelFamily(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	tests := []struct {
-		model         string
-		wantSessionID bool
+		model          string
+		wantClaudeUsed bool
 	}{
-		{model: "gemini-3.1-pro-high", wantSessionID: false},
-		{model: "claude-sonnet-4-5", wantSessionID: true},
+		{model: "gemini-3.1-pro-high", wantClaudeUsed: false},
+		{model: "claude-sonnet-4-5", wantClaudeUsed: true},
 	}
 
 	for _, tt := range tests {
@@ -847,8 +847,25 @@ func TestAntigravityCompatRoutesByMappedModelFamily(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, result)
 			require.Len(t, upstream.requestBodies, 1)
-			require.Equal(t, tt.model, gjson.GetBytes(upstream.requestBodies[0], "model").String())
-			require.Equal(t, tt.wantSessionID, gjson.GetBytes(upstream.requestBodies[0], "request.sessionId").Exists())
+			upstreamBody := gjson.ParseBytes(upstream.requestBodies[0])
+			require.Equal(t, tt.model, upstreamBody.Get("model").String())
+			// 与官方 CLI 一致的 requestId / request.labels / request.sessionId
+			requestID := upstreamBody.Get("requestId").String()
+			require.Regexp(t, `^agent/[0-9a-f-]{36}/\d{13}/[0-9a-f-]{36}/1$`, requestID)
+			cascadeID := upstreamBody.Get("request.labels.cascade_id").String()
+			trajectoryID := upstreamBody.Get("request.labels.trajectory_id").String()
+			require.Equal(t, "agent/"+cascadeID+"/"+strings.SplitN(requestID, "/", 4)[2]+"/"+trajectoryID+"/1", requestID)
+			require.Equal(t, trajectoryID+"-0", upstreamBody.Get("request.labels.request_id").String())
+			require.Equal(t, "CORTEX_TRAJECTORY_SOURCE_CLI", upstreamBody.Get("request.labels.trajectory_source").String())
+			require.Equal(t, "0", upstreamBody.Get("request.labels.last_step_index").String())
+			require.Equal(t, "MODEL_PLACEHOLDER_M532", upstreamBody.Get("request.labels.model_enum").String())
+			wantClaude := "false"
+			if tt.wantClaudeUsed {
+				wantClaude = "true"
+			}
+			require.Equal(t, wantClaude, upstreamBody.Get("request.labels.used_claude").String())
+			require.Equal(t, wantClaude, upstreamBody.Get("request.labels.used_non_gemini_model").String())
+			require.True(t, upstreamBody.Get("request.sessionId").Exists())
 		})
 	}
 }

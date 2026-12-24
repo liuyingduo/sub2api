@@ -84,7 +84,7 @@ func (c *Client) retrieveUserQuotaSummary(ctx context.Context, baseURL, accessTo
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", GetUserAgentForContext(ctx))
+	setAIDEAPIHeaders(req, ctx)
 
 	resp, err := servertiming.Do(c.httpClient, req)
 	if err != nil {
