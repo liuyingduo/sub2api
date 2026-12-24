@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -602,7 +603,7 @@ func TestBuildAntigravityCompatGeminiBody_BillingHeader(t *testing.T) {
 		require.NoError(t, err)
 		body, err := json.Marshal(request)
 		require.NoError(t, err)
-		wrapped, err := svc.buildAntigravityCompatGeminiBody(context.Background(), body, nil, "project-1", request.Model)
+		wrapped, err := svc.buildAntigravityCompatGeminiBody(context.Background(), nil, 0, body, nil, "project-1", request.Model)
 		require.NoError(t, err)
 		if got := gjson.GetBytes(wrapped, "request.systemInstruction.parts.1.text").String(); got != tail {
 			t.Errorf("system text = %q, want %q", got, tail)
@@ -641,7 +642,7 @@ func TestBuildAntigravityCompatGeminiBody_ConfiguresMixedToolInvocations(t *test
 		t.Run(tt.name, func(t *testing.T) {
 			claudeBody := []byte(`{"messages":[{"role":"user","content":"hello"}],"tools":` + tt.tools + `}`)
 			claudeBody = bytes.ReplaceAll(claudeBody, []byte{92}, nil)
-			body, err := svc.buildAntigravityCompatGeminiBody(context.Background(), claudeBody, nil, "project-1", "gemini-2.5-flash")
+			body, err := svc.buildAntigravityCompatGeminiBody(context.Background(), nil, 0, claudeBody, nil, "project-1", "gemini-2.5-flash")
 			require.NoError(t, err)
 
 			var wrapped map[string]any
@@ -1642,4 +1643,47 @@ func TestAntigravityCompatInterleavedThoughtChunksResetIdleTimeout(t *testing.T)
 	require.Contains(t, out, "event: response.reasoning_summary_text.delta")
 	require.Contains(t, out, "event: response.completed")
 	require.NotContains(t, out, "stream_timeout")
+}
+
+func TestAntigravityCompatTrajectoryContinuesAcrossTurns(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := &queuedHTTPUpstreamStub{responses: []*http.Response{
+		antigravityCompatSuccessResponse(), antigravityCompatSuccessResponse(), antigravityCompatSuccessResponse(),
+	}}
+	svc := newAntigravityCompatService(config.GatewayConfig{MaxLineSize: defaultMaxLineSize}, upstream)
+	account := newAntigravityCompatAccount(AccountTypeOAuth)
+	account.ID = 42 // 会话映射按账号隔离，需要真实的账号 ID
+	// 使用非真实上游域名：只验证会话关联，不触发发问前的伴随请求
+	oldBaseURLs := antigravity.BaseURLs
+	antigravity.BaseURLs = []string{"http://127.0.0.1:1"}
+	t.Cleanup(func() { antigravity.BaseURLs = oldBaseURLs })
+
+	forward := func(body string) gjson.Result {
+		c, _ := newAntigravityCompatContext(http.MethodPost, "/v1/chat/completions", []byte(body))
+		result, err := svc.ForwardAsChatCompletions(context.Background(), c, account, []byte(body), nil)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		return gjson.ParseBytes(upstream.requestBodies[len(upstream.requestBodies)-1])
+	}
+
+	// 第 1 轮：新会话
+	turn1 := forward(`{"model":"gemini-3.1-pro-high","messages":[{"role":"user","content":"hi"}],"max_tokens":8}`)
+	// 第 2 轮：历史里带着我们上一轮返回的回答 "ok"，应命中同一 trajectory 并递增步数
+	turn2 := forward(`{"model":"gemini-3.1-pro-high","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}],"max_tokens":8}`)
+	// 第 3 轮：另一个会话，第一句话相同但历史里没有我们的回答，应新建 trajectory
+	turn3 := forward(`{"model":"gemini-3.1-pro-high","messages":[{"role":"user","content":"hi"}],"max_tokens":8}`)
+
+	trajectory1 := turn1.Get("request.labels.trajectory_id").String()
+	trajectory2 := turn2.Get("request.labels.trajectory_id").String()
+	trajectory3 := turn3.Get("request.labels.trajectory_id").String()
+	require.NotEmpty(t, trajectory1)
+	require.Equal(t, trajectory1, trajectory2, "带回显回答的后续请求应复用同一 trajectory")
+	require.NotEqual(t, trajectory1, trajectory3, "没有回显回答的请求应新建 trajectory")
+
+	require.Equal(t, turn1.Get("request.labels.cascade_id").String(), turn2.Get("request.labels.cascade_id").String())
+	require.Regexp(t, `^agent/[0-9a-f-]{36}/\d{13}/`+trajectory1+`/1$`, turn1.Get("requestId").String())
+	require.Regexp(t, `^agent/[0-9a-f-]{36}/\d{13}/`+trajectory2+`/2$`, turn2.Get("requestId").String())
+	require.Equal(t, "0", turn1.Get("request.labels.last_step_index").String())
+	require.Equal(t, "1", turn2.Get("request.labels.last_step_index").String())
+	require.Equal(t, trajectory2+"-1", turn2.Get("request.labels.request_id").String())
 }

@@ -293,7 +293,7 @@ func (s *AntigravityGatewayService) prepareAntigravityCompatCall(
 		_ = s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
-	geminiBody, err := s.buildAntigravityCompatGeminiBody(ctx, request.claudeBody, &claudeRequest, projectID, mappedModel)
+	geminiBody, err := s.buildAntigravityCompatGeminiBody(ctx, c, account.ID, request.claudeBody, &claudeRequest, projectID, mappedModel)
 	if err != nil {
 		return nil, s.writeAntigravityCompatError(c, http.StatusBadRequest, "invalid_request_error", "Invalid request")
 	}
@@ -311,6 +311,8 @@ func (s *AntigravityGatewayService) prepareAntigravityCompatCall(
 
 func (s *AntigravityGatewayService) buildAntigravityCompatGeminiBody(
 	ctx context.Context,
+	c *gin.Context,
+	accountID int64,
 	claudeBody []byte,
 	claudeRequest *antigravity.ClaudeRequest,
 	projectID string,
@@ -338,11 +340,12 @@ func (s *AntigravityGatewayService) buildAntigravityCompatGeminiBody(
 		if cleaned, cleanErr := cleanGeminiRequest(body); cleanErr == nil {
 			body = cleaned
 		}
-		return s.wrapV1InternalRequest(projectID, mappedModel, body)
+		return s.wrapV1InternalRequestFor(c, accountID, projectID, mappedModel, body)
 	}
 
 	options := s.getClaudeTransformOptions(ctx)
 	options.EnableIdentityPatch = true
+	options = s.claudeTransformOptionsWithIdentity(c, accountID, claudeRequest, options)
 	return antigravity.TransformClaudeToGeminiWithOptions(claudeRequest, projectID, mappedModel, options)
 }
 

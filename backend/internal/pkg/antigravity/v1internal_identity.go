@@ -25,17 +25,22 @@ type V1InternalIdentity struct {
 	RequestID    string
 	CascadeID    string
 	TrajectoryID string
+	StartMs      int64
+	Step         int
 }
 
 // NewV1InternalIdentity 生成与官方 CLI 相同结构的标识：
-// requestId = agent/<cascade_id>/<unix_ms>/<trajectory_id>/<step>，step 固定为 1。
+// requestId = agent/<cascade_id>/<unix_ms>/<trajectory_id>/<step>，新会话 step 为 1。
 func NewV1InternalIdentity() V1InternalIdentity {
 	cascadeID := uuid.New().String()
 	trajectoryID := uuid.New().String()
+	startMs := time.Now().UnixMilli()
 	return V1InternalIdentity{
-		RequestID:    fmt.Sprintf("agent/%s/%d/%s/1", cascadeID, time.Now().UnixMilli(), trajectoryID),
+		RequestID:    fmt.Sprintf("agent/%s/%d/%s/1", cascadeID, startMs, trajectoryID),
 		CascadeID:    cascadeID,
 		TrajectoryID: trajectoryID,
+		StartMs:      startMs,
+		Step:         1,
 	}
 }
 
@@ -55,11 +60,12 @@ func (i V1InternalIdentity) Labels(model string) map[string]any {
 	if strings.Contains(strings.ToLower(model), "claude") {
 		usedClaude = "true"
 	}
+	lastStepIndex := strconv.Itoa(i.Step - 1)
 	return map[string]any{
 		"cascade_id":               i.CascadeID,
-		"last_step_index":          "0",
+		"last_step_index":          lastStepIndex,
 		"model_enum":               v1InternalModelEnumPlaceholder,
-		"request_id":               i.TrajectoryID + "-0",
+		"request_id":               i.TrajectoryID + "-" + lastStepIndex,
 		"root_cascade_id":          i.CascadeID,
 		"trajectory_id":            i.TrajectoryID,
 		"trajectory_source":        V1InternalTrajectorySourceCLI,

@@ -162,7 +162,8 @@ type AntigravityGatewayService struct {
 	settingService    *SettingService
 	cache             GatewayCache // 用于模型级限流时清除粘性会话绑定
 	schedulerSnapshot *SchedulerSnapshotService
-	internal500Cache  Internal500CounterCache // INTERNAL 500 渐进惩罚计数器
+	internal500Cache  Internal500CounterCache     // INTERNAL 500 渐进惩罚计数器
+	trajectories      *antigravityTrajectoryStore // 会话 → trajectory 映射（nil 时每次请求新建 trajectory）
 }
 
 func (s *AntigravityGatewayService) upstreamErrorBodyReadLimit() int64 {
@@ -199,6 +200,7 @@ func NewAntigravityGatewayService(
 		settingService:    settingService,
 		cache:             cache,
 		schedulerSnapshot: schedulerSnapshot,
+		trajectories:      newAntigravityTrajectoryStore(),
 		internal500Cache:  internal500Cache,
 	}
 }
@@ -748,8 +750,13 @@ func injectIdentityPatchToGeminiRequest(body []byte) ([]byte, error) {
 	return json.Marshal(request)
 }
 
-// wrapV1InternalRequest 包装请求为 v1internal 格式
+// wrapV1InternalRequest 包装请求为 v1internal 格式（新建 trajectory）。
 func (s *AntigravityGatewayService) wrapV1InternalRequest(projectID, model string, originalBody []byte) ([]byte, error) {
+	return s.wrapV1InternalRequestWithIdentity(nil, projectID, model, originalBody)
+}
+
+// wrapV1InternalRequestWithIdentity 使用指定的会话标识（nil 则新建）包装请求为 v1internal 格式。
+func (s *AntigravityGatewayService) wrapV1InternalRequestWithIdentity(identity *antigravity.V1InternalIdentity, projectID, model string, originalBody []byte) ([]byte, error) {
 	var request map[string]any
 	if err := json.Unmarshal(originalBody, &request); err != nil {
 		return nil, fmt.Errorf("解析请求体失败: %w", err)
@@ -763,7 +770,10 @@ func (s *AntigravityGatewayService) wrapV1InternalRequest(projectID, model strin
 	}
 
 	// 与官方 CLI 一致的 requestId / request.labels / request.sessionId
-	identity := antigravity.NewV1InternalIdentity()
+	if identity == nil {
+		fresh := antigravity.NewV1InternalIdentity()
+		identity = &fresh
+	}
 	if _, ok := request["labels"]; !ok {
 		request["labels"] = identity.Labels(model)
 	}

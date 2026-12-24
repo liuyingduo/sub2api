@@ -20,7 +20,6 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
 )
 
 // antigravityRetryLoopParams 重试循环的参数
@@ -621,6 +620,10 @@ urlFallbackLoop:
 			if err == nil && resp == nil {
 				err = errors.New("upstream returned nil response")
 			}
+			if err == nil && resp != nil && resp.Body != nil {
+				// 透传读取上游响应，按行累积 model 片段，流结束时记录回答哈希以关联后续会话
+				resp.Body = newAntigravityTurnTeeReader(resp.Body, s, p.c)
+			}
 			if err != nil {
 				safeErr := sanitizeUpstreamErrorMessage(err.Error())
 				appendOpsUpstreamError(p.c, OpsUpstreamErrorEvent{
@@ -813,14 +816,25 @@ func shouldRetryAntigravityError(statusCode int) bool {
 // isURLLevelRateLimit 判断是否为 URL 级别的限流（应切换 URL 重试）
 // "Resource has been exhausted" 是 URL/节点级别限流，切换 URL 可能成功
 // "exhausted your capacity on this model" 是账户/模型配额限流，切换 URL 无效
-// prepareTrajectoryBeforeGenerate 与官方 CLI 一致，在 streamGenerateContent 之前发送
-// writeTrajectoryAcls {"trajectoryId": <与 requestId 中相同的 trajectory_id>} 和一次 loadCodeAssist。
+// prepareTrajectoryBeforeGenerate 与官方 CLI 一致：会话的第一次生成（step 1）之前发送
+// writeTrajectoryAcls {"trajectoryId": ...} 和一次 loadCodeAssist；同一会话的后续步骤不再发送。
 // 只对真实上游执行；任何失败只记录日志，不阻断生成。
 func (s *AntigravityGatewayService) prepareTrajectoryBeforeGenerate(p antigravityRetryLoopParams, baseURL string) {
-	trajectoryID := strings.TrimSpace(gjson.GetBytes(p.body, "request.labels.trajectory_id").String())
-	if trajectoryID == "" || p.accessToken == "" || !isAntigravityRealUpstream(baseURL) {
+	if !isAntigravityRealUpstream(baseURL) || p.accessToken == "" || p.c == nil {
 		return
 	}
+	if p.account == nil || p.account.ID <= 0 {
+		return
+	}
+	v, ok := p.c.Get(antigravityRequestIdentityCtxKey)
+	if !ok {
+		return
+	}
+	rec, ok := v.(*antigravityRequestIdentity)
+	if !ok || rec == nil || rec.identity.Step != 1 || rec.aclWritten {
+		return
+	}
+	rec.aclWritten = true
 	client, err := antigravity.NewClient(p.proxyURL)
 	if err != nil {
 		logger.LegacyPrintf("service.antigravity_gateway", "%s prepare_trajectory: create_client_failed error=%v", p.prefix, err)
@@ -828,7 +842,7 @@ func (s *AntigravityGatewayService) prepareTrajectoryBeforeGenerate(p antigravit
 	}
 	ctx, cancel := context.WithTimeout(p.ctx, antigravityPrepareTrajectoryTimeout)
 	defer cancel()
-	if err := client.WriteTrajectoryAcls(ctx, baseURL, p.accessToken, trajectoryID); err != nil {
+	if err := client.WriteTrajectoryAcls(ctx, baseURL, p.accessToken, rec.identity.TrajectoryID); err != nil {
 		logger.LegacyPrintf("service.antigravity_gateway", "%s prepare_trajectory: write_trajectory_acls_failed error=%v", p.prefix, err)
 	}
 	if _, _, err := client.LoadCodeAssist(ctx, p.accessToken); err != nil {

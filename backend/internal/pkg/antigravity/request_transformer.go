@@ -46,6 +46,9 @@ type TransformOptions struct {
 	// 为空时使用默认模板（包含 [IDENTITY_PATCH] 及 SYSTEM_PROMPT_BEGIN 标记）。
 	IdentityPatch string
 	EnableMCPXML  bool
+	// V1Identity 可选：本次请求使用的 v1internal 会话标识（requestId / labels）。
+	// 为空时新建一条 trajectory。同一客户端请求内的重试应复用同一个值。
+	V1Identity *V1InternalIdentity
 }
 
 func DefaultTransformOptions() TransformOptions {
@@ -178,6 +181,9 @@ func TransformClaudeToGeminiWithOptions(claudeReq *ClaudeRequest, projectID, map
 	}
 	// 与官方 CLI 一致的 request.labels / sessionId
 	identity := NewV1InternalIdentity()
+	if opts.V1Identity != nil {
+		identity = *opts.V1Identity
+	}
 	innerRequest.Labels = identity.Labels(targetModel)
 	if innerRequest.SessionID == "" {
 		innerRequest.SessionID = NewV1InternalSessionID()
